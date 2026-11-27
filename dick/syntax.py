@@ -23,7 +23,7 @@ HELP = """DICK — Detective Index Collection Kit
   list    [关键词...]      列出本机已安装的包
   search  关键词...        跨来源搜索
   update  [--source 来源]  刷新索引缓存
-  upgrade [--source 来源]  整机升级（相当于 pacman -Syu）
+  upgrade [--source 来源]  升级已启用且可用的来源（系统包管理器、Flatpak、Snap 等）
   updateme                 更新 DICK 自己（install.sh 装的走 git + pip）
   removeme                 卸载 DICK 自己（默认保留配置，--purge 一起删）
   web                      启动本地 Web GUI（应用商店界面，默认 http://127.0.0.1:3907）

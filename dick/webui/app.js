@@ -1410,6 +1410,11 @@ function summarize(snapshot, request) {
       : `${item.package || item.name} 未卸载：${item.error || `退出码 ${item.returncode}`}`).join('\n');
   }
   if (request.action === 'upgrade') {
+    if (Array.isArray(result.results) && result.results.length) {
+      return result.results.map((item) => item.success
+        ? `${item.source} 升级${result.dry_run ? '演练完成' : '成功'}`
+        : `${item.source} 升级失败：${item.error || `退出码 ${item.returncode}`}`).join('\n');
+    }
     return result.success ? '整机升级命令执行成功。' : `升级命令退出码 ${result.returncode}。`;
   }
   if (request.action === 'update') {

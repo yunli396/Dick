@@ -730,7 +730,12 @@ class WebApp:
         if not dry_run and kind != "updateme" and self.settings.root.resolve() != Path("/").resolve():
             raise DickError("--root 只用于读取源配置；系统变更请在真实根目录下执行，或使用演练模式")
         sources = body.get("sources")
-        if sources is None and kind != "updateme":
+        if sources is None and kind == "upgrade":
+            # 只有查询串里显式给了筛选来源才解析；未传时保持 None，交给 job_upgrade 按「整机升级」
+            # 规则挑选本系统原生包管理器 + 所有已启用且可用的跨发行版来源。
+            if query.get("sources") or query.get("source"):
+                sources = self.sources_param(query)
+        elif sources is None and kind != "updateme":
             sources = self.sources_param(query, installed=kind == "remove")
         elif sources is None:
             sources = []
@@ -783,15 +788,16 @@ class WebApp:
                     job.log(f"{title}：{'演练' if dry_run else '执行'}"
                             + (f"（分支 {ref}）" if ref else ""))
                     return self.job_self_update(job, ref or None, dry_run)
-                job.log(f"{title}：{'演练' if dry_run else '执行'}；来源 " + "、".join(sources))
-                if kind == "install":
-                    result = self.job_install(job, targets, sources, dry_run, yes, password)
-                elif kind == "remove":
-                    result = self.job_remove(job, targets, sources, deep, dry_run, yes, packages, password)
-                elif kind == "upgrade":
+                if kind == "upgrade":
                     result = self.job_upgrade(job, sources, dry_run, yes, password)
                 else:
-                    result = self.job_update(job, sources)
+                    job.log(f"{title}：{'演练' if dry_run else '执行'}；来源 " + "、".join(sources))
+                    if kind == "install":
+                        result = self.job_install(job, targets, sources, dry_run, yes, password)
+                    elif kind == "remove":
+                        result = self.job_remove(job, targets, sources, deep, dry_run, yes, packages, password)
+                    else:
+                        result = self.job_update(job, sources)
                 if privileged:
                     self.note_privilege(not (isinstance(result, dict) and result.get("auth_failed")))
                 return result
@@ -887,10 +893,16 @@ class WebApp:
     def job_upgrade(self, job, sources, dry_run, yes, password=""):
         installer = Installer(self.settings, None, job.log, dry_run, yes, stream=job.log,
                               password=password)
-        command = installer.upgrade_command(sources)
-        code = installer.execute(command)
-        return {"command": command, "returncode": code, "success": code == 0, "dry_run": dry_run,
-                "auth_failed": installer.auth_failed}
+        plan = installer.upgrade_plan(sources)
+        job.log(f"整机升级：{'演练' if dry_run else '执行'}；来源 " + "、".join(source for source, _ in plan))
+        results = installer.upgrade(sources, plan=plan)
+        success = all(item["success"] for item in results)
+        payload = {"results": results, "success": success, "dry_run": dry_run,
+                   "auth_failed": installer.auth_failed}
+        if len(results) == 1:
+            payload["command"] = results[0]["command"]
+            payload["returncode"] = results[0]["returncode"]
+        return payload
 
     def job_update(self, job, sources):
         repositories, errors = discover(self.settings, respect_enabled=True, native=True)

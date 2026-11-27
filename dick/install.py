@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 
+from .config import LAST_SOURCE, SOURCES
 from .models import DickError
 from .parsers import NIX_FLAKE_FLAGS
 
@@ -59,6 +60,7 @@ def aur_helper():
 
 # 「原生」来源 = 直接装进系统的包管理器；flatpak IDE 降级时排到它们之后。
 NATIVE_SOURCES = ("pacman", "apt", "dnf", "apk")
+FAMILY_NATIVE = {"arch": "pacman", "debian": "apt", "fedora": "dnf", "alpine": "apk"}
 
 # AppStream 分类里代表「IDE / 开发工具」的类别。flatpak 的沙箱碰不到系统级工具链
 # （编译器、SDK、容器、shell 环境），IDE 装在 flatpak 里通常会缺这少那，安装时若
@@ -441,21 +443,109 @@ class Installer:
         raise DickError(f"不支持卸载来源：{source}")
 
     def native_source(self, sources=None):
-        preferred = {"arch": "pacman", "debian": "apt", "fedora": "dnf",
-                     "alpine": "apk"}.get(self.settings.family)
+        preferred = FAMILY_NATIVE.get(self.settings.family)
         ordered = list(dict.fromkeys([preferred, *self.settings.priority]))
         for source in ordered:
-            if source in {"pacman", "apt", "dnf", "apk"} and (sources is None or source in sources) and self.settings.available(source):
+            if source in NATIVE_SOURCES and (sources is None or source in sources) and self.settings.available(source):
                 return source
-        raise DickError("未找到可用的系统包管理器；upgrade 只作用于 pacman/apt/dnf/apk")
+        raise DickError("未找到可用的系统包管理器（pacman/apt/dnf/apk）")
 
-    def upgrade_command(self, sources=None):
-        source = self.native_source(sources)
+    def upgrade_command_for(self, source):
+        """生成单个来源的升级命令。"""
         if source == "pacman":
             return self.privileged(["pacman", "-Syu", *(["--noconfirm"] if self.yes else [])])
+        if source == "aur":
+            if hasattr(os, "geteuid") and os.geteuid() == 0 and not self.dry_run:
+                raise DickError("AUR 构建必须以普通用户运行")
+            helper = aur_helper()
+            if helper is None:
+                raise DickError(AUR_HELPER_HINT)
+            return [helper, "-Sua", *(["--noconfirm"] if self.yes else [])]
         if source == "apt":
             return self.privileged(["apt-get", "upgrade", *(["-y"] if self.yes else [])])
+        if source == "dnf":
+            return self.privileged(["dnf", "upgrade", *(["-y"] if self.yes else [])])
         if source == "apk":
             # -U 先更新索引再升级，等价于 apk update && apk upgrade。
             return self.privileged(["apk", "-U", "upgrade"])
-        return self.privileged(["dnf", "upgrade", *(["-y"] if self.yes else [])])
+        if source == "flatpak":
+            return ["flatpak", "update", *(["-y"] if self.yes else [])]
+        if source == "snap":
+            return self.privileged(["snap", "refresh"])
+        if source == "linyaps":
+            # 同安装/卸载：走 sudo 绕过 polkit 的 auth_admin 授权；ll-cli upgrade 不接受 -y。
+            return self.privileged(["ll-cli", "upgrade"])
+        if source == "guix":
+            return ["guix", "upgrade"]
+        if source == "nixpkgs":
+            return ["nix", *NIX_FLAKE_FLAGS, "profile", "upgrade", "--all"]
+        raise DickError(f"不支持升级来源：{source}")
+
+    def upgrade_sources(self, sources=None):
+        """解析要升级的来源列表；未显式指定时涵盖本系统原生源与所有已启用且可用的跨发行版来源。"""
+        if sources is not None:
+            requested = list(dict.fromkeys(sources))
+            if not requested:
+                raise DickError("未指定要升级的来源")
+            unavailable = [source for source in requested if not self.settings.available(source)]
+            if unavailable:
+                raise DickError("以下来源的原生管理器不可用：" + "、".join(unavailable))
+            return requested
+
+        preferred = FAMILY_NATIVE.get(self.settings.family)
+        native = next(
+            (source for source in dict.fromkeys([preferred, *self.settings.priority])
+             if source in NATIVE_SOURCES and self.settings.enabled(source) and self.settings.available(source)),
+            None,
+        )
+        non_native = [source for source in self.settings.priority if source not in NATIVE_SOURCES]
+        extras = [source for source in SOURCES if source not in NATIVE_SOURCES and source not in non_native]
+        if LAST_SOURCE in non_native:
+            at = non_native.index(LAST_SOURCE)
+            non_native = [*non_native[:at], *extras, *non_native[at:]]
+        else:
+            non_native = [*non_native, *extras]
+
+        selected = [native] if native else []
+        for source in non_native:
+            if not (self.settings.enabled(source) and self.settings.available(source)):
+                continue
+            if source == "aur":
+                if aur_helper() is None:
+                    continue
+                if hasattr(os, "geteuid") and os.geteuid() == 0 and not self.dry_run:
+                    self.report("跳过 aur：AUR 构建必须以普通用户运行")
+                    continue
+            selected.append(source)
+        if not selected:
+            raise DickError("未找到可用的升级来源；使用 dick source scan 检查已启用的来源")
+        return selected
+
+    def upgrade_plan(self, sources=None):
+        """生成 [(source, command), ...] 升级计划。"""
+        return [(source, self.upgrade_command_for(source)) for source in self.upgrade_sources(sources)]
+
+    def upgrade_command(self, sources=None):
+        if isinstance(sources, str):
+            return self.upgrade_command_for(sources)
+        return self.upgrade_plan(sources)[0][1]
+
+    def upgrade(self, sources=None, plan=None):
+        """按计划依次升级各来源；单个来源失败继续后续来源，密码错误或中断则中止。"""
+        plan = self.upgrade_plan(sources) if plan is None else plan
+        results = []
+        for source, command in plan:
+            code = self.execute(command)
+            if code < 0 or code in {130, 143}:
+                raise KeyboardInterrupt
+            record = {"source": source, "command": command, "returncode": code,
+                      "success": code == 0, "dry_run": self.dry_run}
+            if code != 0:
+                record["error"] = self.failure_reason(code)
+            results.append(record)
+            if self.auth_failed:
+                self.report("sudo 密码不正确，不再继续升级其它来源。")
+                break
+            if code != 0:
+                self.report(f"{source} 升级失败：{record['error']}")
+        return results

@@ -401,11 +401,15 @@ def run_remove(settings, action, args, sources):
 
 def run_upgrade(settings, args):
     installer = Installer(settings, None, report, args.dry_run, args.yes, sys.stderr if args.json else None)
-    command = installer.upgrade_command(args.source)
-    code = installer.execute(command)
+    results = installer.upgrade(args.source)
+    success = all(item["success"] for item in results)
     if args.json:
-        emit({"command": command, "returncode": code, "dry_run": args.dry_run})
-    return 0 if code == 0 else 1
+        payload = {"results": results, "success": success, "dry_run": args.dry_run}
+        if len(results) == 1:
+            payload["command"] = results[0]["command"]
+            payload["returncode"] = results[0]["returncode"]
+        emit(payload)
+    return 0 if success else 1
 
 
 def report_self(payload):
@@ -456,6 +460,8 @@ def run(argv):
                      no_token=args.no_token)
     if action.name in MUTATING and not args.dry_run and settings.root.resolve() != Path("/").resolve():
         raise DickError("--root 只用于读取源配置；系统变更请在真实根目录下执行，或使用 --dry-run")
+    if action.name == "upgrade":
+        return run_upgrade(settings, args)
     repositories, errors = discover(settings, respect_enabled=action.name not in SOURCE_VIEWS,
                                     native=action.name != "source_list")
     if action.name in SOURCE_VIEWS:
@@ -465,8 +471,6 @@ def run(argv):
     sources = args.source or list(dict.fromkeys(repository.source for repository in repositories))
     if action.name == "remove":
         return run_remove(settings, action, args, sources)
-    if action.name == "upgrade":
-        return run_upgrade(settings, args)
     if action.name == "list":
         return run_list(settings, action, args, sources)
     cache = Cache(settings.cache_dir)

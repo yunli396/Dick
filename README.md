@@ -83,7 +83,7 @@ dick web
 | `dick list [关键词] [--source X]` | 列出本机已安装的包 |
 | `dick search <关键词> [--source X] [--exact]` | 搜索索引与缓存 |
 | `dick update [--source X]` | 刷新索引与缓存 |
-| `dick upgrade [--source X]` | 升级 |
+| `dick upgrade [--source X]` | 升级本系统原生包管理器及已启用的跨发行版来源（可用 `--source` 指定来源，如 `snap`） |
 | `dick updateme [--ref 分支] [--prefix 路径]` | 更新 DICK 自己（install.sh 装法：git + pip；源码工作区：`git pull --ff-only`） |
 | `dick removeme [--purge] [--prefix 路径]` | 卸载 DICK 自己；默认保留配置，`--purge` 连配置与缓存一起删 |
 | `dick web [--host H] [--port P] [--open] [--tls\|--no-tls] [--token T\|--no-token]` | 启动本地 Web GUI，默认 `http://127.0.0.1:3907` |
@@ -203,7 +203,7 @@ Flatpak 优先匹配完整应用 ID，也支持唯一的 ID 末段别名：`fire
 
 `--dry-run` 显示要执行的原生命令；仍可能联网查询、更新 DICK 缓存。它不调用安装、卸载、升级命令，也无法预测这些命令真正执行后会不会失败。AUR 安装需要事先安装 `paru` 或 `yay`，并以普通用户运行。系统管理器（pacman/apt/dnf/**apk**）需要 root 或 sudo；Flatpak 自己处理权限；Guix 与 Nixpkgs 装进当前用户的 profile（`guix install`、`nix profile install`），**不加 sudo**；玲珑（Linyaps）的安装与卸载由系统 D-Bus 上的 `PackageManager` 服务执行，该服务用 polkit 的 `org.deepin.linglong.PackageManager1.install|uninstall` 规则把关（三条默认值都是 `auth_admin`，普通用户调用要靠桌面会话里的认证框），所以 DICK 同样给它加 `sudo`——否则从手机点「获取」只会等到 `Error 9: not authorized`。
 
-**DICK 的索引与原生管理器本地数据库是两套数据。** `dick update` 只更新 DICK，原生安装仍使用管理器自身的数据库、签名、依赖和优先级规则。Arch 请保持系统正常滚动更新（`dick upgrade` 会调用 `sudo pacman -Syu`）；APT 如需同步原生数据库使用 `sudo apt-get update`。DICK 不以单独的原生 `pacman -Sy` 自动引入局部升级风险。
+**DICK 的索引与原生管理器本地数据库是两套数据。** `dick update` 只更新 DICK，原生安装仍使用管理器自身的数据库、签名、依赖和优先级规则。`dick upgrade` 会按顺序升级本系统原生包管理器（例如 Arch 上的 `sudo pacman -Syu`、Debian/Ubuntu 上的 `sudo apt-get upgrade`）以及所有已启用且可用的跨发行版来源（`paru`/`yay -Sua`、`flatpak update`、`sudo snap refresh`、`sudo ll-cli upgrade`、`guix upgrade`、`nix profile upgrade --all`）；也可以用 `dick upgrade --source snap` 这类参数单独升级某一个来源。APT 如需同步原生数据库使用 `sudo apt-get update`。DICK 不以单独的原生 `pacman -Sy` 自动引入局部升级风险。
 
 ## 配置
 

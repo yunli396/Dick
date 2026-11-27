@@ -34,7 +34,7 @@ from dick.cli import choose_candidates, main, ranking_key, read_key
 from dick.config import LAST_SOURCE, PRIORITIES, SOURCES, Settings
 from dick.discovery import apk_repositories, apt_repositories, discover, dnf_repositories, pacman_repositories
 from dick.index import Index
-from dick.install import Installer
+from dick.install import AUR_HELPER_HINT, Installer
 from dick.local import FILE_LISTS, LIST_COMMANDS, PARSERS, matches, rank, read_installed
 from dick.models import DickError, LocalPackage, Package, Repository
 from dick.network import HTTPClient, decompress
@@ -1435,6 +1435,142 @@ class InstallationTests(FixtureTest):
         self.assertEqual(result["source"], "linyaps")
         self.assertEqual(run.call_args_list[1].args[0], ["ll-cli", "install", "org.mozilla.firefox"])
 
+    def test_upgrade_commands_cover_every_source(self):
+        """全部 10 个来源的升级命令：snap/ll-cli/guix/nixpkgs 不加 -y，aur 只升 -Sua。"""
+        self.settings.root = Path("/")
+        for yes, expected in (
+            (False, {
+                "pacman": ["sudo", "pacman", "-Syu"],
+                "aur": ["paru", "-Sua"],
+                "apt": ["sudo", "apt-get", "upgrade"],
+                "dnf": ["sudo", "dnf", "upgrade"],
+                "apk": ["sudo", "apk", "-U", "upgrade"],
+                "flatpak": ["flatpak", "update"],
+                "snap": ["sudo", "snap", "refresh"],
+                "linyaps": ["sudo", "ll-cli", "upgrade"],
+                "guix": ["guix", "upgrade"],
+                "nixpkgs": ["nix", *NIX_FLAKE_FLAGS, "profile", "upgrade", "--all"],
+            }),
+            (True, {
+                "pacman": ["sudo", "pacman", "-Syu", "--noconfirm"],
+                "aur": ["paru", "-Sua", "--noconfirm"],
+                "apt": ["sudo", "apt-get", "upgrade", "-y"],
+                "dnf": ["sudo", "dnf", "upgrade", "-y"],
+                "apk": ["sudo", "apk", "-U", "upgrade"],
+                "flatpak": ["flatpak", "update", "-y"],
+                "snap": ["sudo", "snap", "refresh"],
+                "linyaps": ["sudo", "ll-cli", "upgrade"],
+                "guix": ["guix", "upgrade"],
+                "nixpkgs": ["nix", *NIX_FLAKE_FLAGS, "profile", "upgrade", "--all"],
+            }),
+        ):
+            installer = Installer(self.settings, Mock(), self.messages.append, yes=yes)
+            installer.privileged = lambda command: ["sudo", *command]
+            with patch("dick.install.aur_helper", return_value="paru"), \
+                    patch("dick.install.os.geteuid", return_value=1000):
+                for source, command in expected.items():
+                    with self.subTest(yes=yes, source=source):
+                        self.assertEqual(installer.upgrade_command_for(source), command)
+        installer = Installer(self.settings, Mock(), self.messages.append)
+        with patch("dick.install.aur_helper", return_value=None), \
+                patch("dick.install.os.geteuid", return_value=1000):
+            with self.assertRaisesRegex(DickError, "paru"):
+                installer.upgrade_command_for("aur")
+        with patch("dick.install.aur_helper", return_value="paru"), \
+                patch("dick.install.os.geteuid", return_value=0):
+            with self.assertRaisesRegex(DickError, "普通用户"):
+                installer.upgrade_command_for("aur")
+        with self.assertRaisesRegex(DickError, "不支持升级来源"):
+            installer.upgrade_command_for("pip")
+
+    def test_upgrade_plan_includes_native_and_enabled_non_native_sources(self):
+        """整机升级涵盖本系统原生源与所有已启用且可用的跨发行版来源，并遵循禁用与权限边界。"""
+        self.write("etc/os-release", "ID=ubuntu\nID_LIKE=debian\n")
+        debian_cfg = self.write("etc/debian.toml", "")
+        debian = Settings(debian_cfg, self.root, self.root / "deb-cache", create=True)
+        installer = Installer(debian, Mock(), self.messages.append, dry_run=True)
+        installer.privileged = lambda command: ["sudo", *command]
+        with patch.object(debian, "available", side_effect=lambda s: s in {"apt", "pacman", "flatpak", "snap"}), \
+                patch("dick.install.aur_helper", return_value=None):
+            self.assertEqual(installer.upgrade_sources(None), ["apt", "flatpak", "snap"])
+            debian.set_enabled([source for source in SOURCES if source != "snap"])
+            self.assertEqual(installer.upgrade_sources(None), ["apt", "flatpak"])
+            with self.assertRaisesRegex(DickError, "以下来源的原生管理器不可用"):
+                installer.upgrade_sources(["linyaps"])
+            with self.assertRaisesRegex(DickError, "未指定要升级的来源"):
+                installer.upgrade_sources([])
+
+        # 自定义 priority 漏掉新来源（如 linyaps）时仍能带出，且 snap 依旧排在末尾
+        custom_cfg = self.write("etc/custom-deb.toml", '[priority.debian]\norder = ["apt", "flatpak", "snap"]\n')
+        custom = Settings(custom_cfg, self.root, self.root / "custom-cache", create=True)
+        custom_installer = Installer(custom, Mock(), self.messages.append, dry_run=True)
+        with patch.object(custom, "available", side_effect=lambda s: s in {"apt", "flatpak", "linyaps", "snap"}), \
+                patch("dick.install.aur_helper", return_value=None):
+            self.assertEqual(custom_installer.upgrade_sources(None), ["apt", "flatpak", "linyaps", "snap"])
+
+        # Arch：缺 AUR 助手时静默跳过 aur；有助手时在 pacman 后执行 paru -Sua；root 非 dry-run 跳过 aur 并提示
+        self.write("etc/os-release", "ID=arch\n")
+        arch_cfg = self.write("etc/arch.toml", "")
+        arch = Settings(arch_cfg, self.root, self.root / "arch-cache", create=True)
+        arch_installer = Installer(arch, Mock(), self.messages.append, dry_run=False)
+        arch_installer.privileged = lambda command: ["sudo", *command]
+        with patch.object(arch, "available", side_effect=lambda s: s in {"pacman", "aur", "flatpak", "snap"}):
+            with patch("dick.install.aur_helper", return_value=None):
+                self.assertEqual(arch_installer.upgrade_sources(None), ["pacman", "flatpak", "snap"])
+            with patch("dick.install.aur_helper", return_value="paru"), \
+                    patch("dick.install.os.geteuid", return_value=1000):
+                self.assertEqual(arch_installer.upgrade_plan(None), [
+                    ("pacman", ["sudo", "pacman", "-Syu"]),
+                    ("aur", ["paru", "-Sua"]),
+                    ("flatpak", ["flatpak", "update"]),
+                    ("snap", ["sudo", "snap", "refresh"]),
+                ])
+            self.messages.clear()
+            with patch("dick.install.aur_helper", return_value="paru"), \
+                    patch("dick.install.os.geteuid", return_value=0):
+                self.assertEqual(arch_installer.upgrade_sources(None), ["pacman", "flatpak", "snap"])
+            self.assertIn("跳过 aur", "\n".join(self.messages))
+
+    def test_upgrade_continues_after_source_failure_and_stops_on_auth_failure_or_interrupt(self):
+        """单源失败不阻断后续来源；密码错误或收到中断信号则立即停止。"""
+        installer = self.installer(Mock())
+        plan = [("apt", ["sudo", "apt-get", "upgrade"]), ("snap", ["sudo", "snap", "refresh"])]
+
+        def fail_first_then_succeed(command):
+            if command[1] == "apt-get":
+                installer.last_output = ["E: broken"]
+                return 100
+            installer.last_output = []
+            return 0
+
+        with patch.object(installer, "execute", side_effect=fail_first_then_succeed):
+            results = installer.upgrade(plan=plan)
+        self.assertEqual(len(results), 2)
+        self.assertFalse(results[0]["success"])
+        self.assertEqual(results[0]["error"], "E: broken")
+        self.assertTrue(results[1]["success"])
+        self.assertIn("apt 升级失败", "\n".join(self.messages))
+
+        self.messages.clear()
+        auth_installer = self.installer(Mock())
+
+        def fail_auth(command):
+            auth_installer.auth_failed = True
+            auth_installer.last_output = ["对不起，请重试。"]
+            return 1
+
+        with patch.object(auth_installer, "execute", side_effect=fail_auth) as execute:
+            results = auth_installer.upgrade(plan=plan)
+        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(len(results), 1)
+        self.assertIn("sudo 密码不正确", "\n".join(self.messages))
+
+        interrupt_installer = self.installer(Mock())
+        with patch.object(interrupt_installer, "execute", return_value=130) as execute:
+            with self.assertRaises(KeyboardInterrupt):
+                interrupt_installer.upgrade(plan=plan)
+        self.assertEqual(execute.call_count, 1)
+
 
 class RankingKeyTests(unittest.TestCase):
     """方向键挪高亮、J/K（或 Shift+↑/↓）挪来源——两件事分开，才不会按着 ↓ 一直搬同一个来源。"""
@@ -1733,13 +1869,51 @@ class CLITests(FixtureTest):
     def test_upgrade_plan_uses_native_manager(self):
         with patch.object(Settings, "available", side_effect=lambda source: source == "pacman"), \
                 patch.object(Installer, "privileged", lambda self, command: ["sudo", *command]):
-            code, output, _ = self.run_cli(self.common("--json", "upgrade", "--dry-run"))
+            code, output, _ = self.run_cli(self.common("--config", str(self.config), "--json", "upgrade", "--dry-run"))
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(output)["command"], ["sudo", "pacman", "-Syu"])
+        payload = json.loads(output)
+        self.assertEqual(payload["command"], ["sudo", "pacman", "-Syu"])
+        self.assertEqual([item["source"] for item in payload["results"]], ["pacman"])
         with patch.object(Settings, "available", side_effect=lambda source: source == "flatpak"):
-            code, _, errors = self.run_cli(self.common("upgrade", "--dry-run"))
+            code, output, _ = self.run_cli(self.common("--config", str(self.config), "--json", "upgrade", "--dry-run"))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["command"], ["flatpak", "update"])
+        with patch.object(Settings, "available", return_value=False):
+            code, _, errors = self.run_cli(self.common("--config", str(self.config), "upgrade", "--dry-run"))
         self.assertEqual(code, 1)
-        self.assertIn("upgrade 只作用于", errors)
+        self.assertIn("未找到可用的升级来源", errors)
+
+    def test_upgrade_cli_upgrades_apt_and_snap_and_supports_source_filter(self):
+        self.write("etc/os-release", "ID=ubuntu\nID_LIKE=debian\n")
+        config = self.write("conf/upgrade.toml", "")
+        common = self.common("--config", str(config))
+        with patch.object(Settings, "available", side_effect=lambda source: source in {"apt", "flatpak", "snap"}), \
+                patch.object(Installer, "privileged", lambda self, command: ["sudo", *command]), \
+                patch("dick.install.aur_helper", return_value=None):
+            code, output, _ = self.run_cli([*common, "--json", "upgrade", "--dry-run"])
+            self.assertEqual(code, 0)
+            payload = json.loads(output)
+            self.assertTrue(payload["success"])
+            self.assertEqual([(item["source"], item["command"]) for item in payload["results"]], [
+                ("apt", ["sudo", "apt-get", "upgrade"]),
+                ("flatpak", ["flatpak", "update"]),
+                ("snap", ["sudo", "snap", "refresh"]),
+            ])
+
+            code, output, _ = self.run_cli([*common, "--json", "upgrade", "--source", "snap", "--dry-run"])
+            self.assertEqual(code, 0)
+            snap_payload = json.loads(output)
+            self.assertEqual(snap_payload["command"], ["sudo", "snap", "refresh"])
+            self.assertEqual(len(snap_payload["results"]), 1)
+
+            self.run_cli([*common, "source", "disable", "snap"])
+            code, output, _ = self.run_cli([*common, "--json", "upgrade", "--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertEqual([item["source"] for item in json.loads(output)["results"]], ["apt", "flatpak"])
+
+            code, _, errors = self.run_cli([*common, "--json", "upgrade", "--source", "snap", "--dry-run"])
+            self.assertEqual(code, 1)
+            self.assertIn("来源已禁用", errors)
 
     def test_fixture_root_blocks_real_system_mutation(self):
         with contextlib.redirect_stderr(io.StringIO()) as output, patch("dick.install.subprocess.run") as run:
@@ -2347,6 +2521,28 @@ class WebAppTests(FixtureTest):
             snapshot = self.wait(app, payload["job"]["id"])
         self.assertEqual(snapshot["status"], "done")
         self.assertIn("pacman -Syu", "\n".join(snapshot["lines"]))
+
+    def test_upgrade_job_without_sources_upgrades_native_and_snap(self):
+        self.write("etc/os-release", "ID=ubuntu\nID_LIKE=debian\n")
+        app = self.app()
+        with patch.object(Settings, "available", side_effect=lambda source: source in {"apt", "snap"}), \
+                patch.object(Installer, "privileged", lambda self, command: ["sudo", *command]), \
+                patch("dick.install.aur_helper", return_value=None):
+            payload = app.action({}, {"action": "upgrade", "dry_run": True})
+            snapshot = self.wait(app, payload["job"]["id"])
+            self.assertIsNone(payload["request"]["sources"])
+            self.assertEqual(snapshot["status"], "done")
+            self.assertTrue(snapshot["result"]["success"])
+            self.assertEqual([item["source"] for item in snapshot["result"]["results"]], ["apt", "snap"])
+            log = "\n".join(snapshot["lines"])
+            self.assertIn("apt-get upgrade", log)
+            self.assertIn("snap refresh", log)
+
+            snap_only = app.action({}, {"action": "upgrade", "dry_run": True, "sources": ["snap"]})
+            snap_snapshot = self.wait(app, snap_only["job"]["id"])
+        self.assertEqual(snap_snapshot["status"], "done")
+        self.assertEqual(snap_snapshot["result"]["command"], ["sudo", "snap", "refresh"])
+        self.assertEqual(len(snap_snapshot["result"]["results"]), 1)
 
     def test_unknown_job_is_reported(self):
         with self.assertRaisesRegex(DickError, "未知任务"):

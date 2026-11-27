@@ -120,7 +120,7 @@
     <section class="view" id="view-updates" hidden>
       <div class="view-head">
         <h1>更新与升级</h1>
-        <p class="muted">刷新 DICK 索引缓存，或触发系统包管理器的整机升级。</p>
+        <p class="muted">刷新 DICK 索引缓存，或升级系统包管理器与已启用的跨发行版来源。</p>
       </div>
       <div class="cards">
         <article class="card action-card">
@@ -133,7 +133,7 @@
         </article>
         <article class="card action-card">
           <h2>整机升级</h2>
-          <p class="muted">相当于 <code>pacman -Syu</code>：交给系统包管理器升级全部软件包。</p>
+          <p class="muted">相当于 <code>dick upgrade</code>：依次升级系统包管理器及已启用的其它来源（Flatpak、Snap、AUR、玲珑等）。</p>
           <div class="btn-row">
             <button class="btn" data-action="upgrade" data-dry="1">演练</button>
             <button class="btn btn-danger" data-action="upgrade" data-dry="0">升级</button>
